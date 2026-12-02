@@ -405,10 +405,23 @@ impl PageScriptHost {
             .inferred_frame_style_viewport_cache_observability()
     }
 
-    /// Lazily publishes a missing screen layout for this main Document.
-    ///
-    /// Every consumer shares the same recursive tree. Missing nodes or newly
-    /// navigated frames in an existing tree must not refresh the whole page.
+    fn layout_inputs(&self) -> super::layout_state::LayoutInputs {
+        super::layout_state::LayoutInputs {
+            dom: self.dom_host().dom_version(),
+            styles: self
+                .style_engine
+                .visual_style_input_generations(self.active_layout_document_handles()),
+            visual: self.visual_state_generation(),
+            resources: self.visual_resource_generation(),
+            viewport: self.layout_viewport_for_document(self.document_handle()),
+        }
+    }
+
+    /// Publishes a screen layout for Lazy geometry reads, rebuilding it when
+    /// the DOM, style, viewport or visual resources changed since the last
+    /// publication. Scripts that mutate styles and measure again in one task,
+    /// such as text fitting and pagination loops, then see current geometry as
+    /// Chromium does.
     pub(crate) fn ensure_initial_layout(&self) -> Result<(), LayoutError> {
         if !self.layout_policy.uses_real_layout() {
             return Ok(());
@@ -417,12 +430,13 @@ impl PageScriptHost {
             return Err(LayoutError::ReentrantLayoutPass);
         }
         let document = self.document_handle();
-        if self
-            .document_layout_state
-            .borrow()
-            .latest_layout(document)
-            .is_some()
-        {
+        let inputs = self.layout_inputs();
+        let current = {
+            let state = self.document_layout_state.borrow();
+            state.latest_layout(document).is_some()
+                && state.published_inputs.as_ref() == Some(&inputs)
+        };
+        if current {
             return Ok(());
         }
         let request = LayoutPassRequest::new(
@@ -699,6 +713,8 @@ impl PageScriptHost {
                 #[cfg(feature = "devtools")]
                 frames.geometry,
             );
+        let inputs = self.layout_inputs();
+        self.document_layout_state.borrow_mut().published_inputs = Some(inputs);
         for (target, size) in sampled_viewports {
             self.sample_realtime_frame_viewport(target, size);
         }
